@@ -17,6 +17,8 @@ const test = base.extend<{ page: any }>({
 test.describe.configure({ mode: 'serial' }); // sequential
 test.setTimeout(TEST_SETUP_TIMEOUT);
 
+const isArm64 = ['arm64', 'aarch64'].includes(process.env.CLUSTER_ARCH ?? '');
+
 test.describe('WTOCTL : Change ', () => {
     let terminal: WebTerminalPage;
 
@@ -28,6 +30,8 @@ test.describe('WTOCTL : Change ', () => {
     });
 
     test('Set tooling image', async () => {
+        test.skip(isArm64, 'Skipping: test image quay.io/aobuchow/wto-tooling:prerelease-test-image is amd64-only');
+
         console.log('[STEP 1/5] Typing and entering command to set tooling image...');
         await terminal.typeAndEnterIntoWebTerminal('wtoctl set image quay.io/aobuchow/wto-tooling:prerelease-test-image');
 
