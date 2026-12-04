@@ -73,7 +73,10 @@ export async function loginOpenShift(page: Page, options: LoginOptions) {
   await passwordInput.fill(password);
   await loginButton.click();
 
-  await page.waitForLoadState('networkidle');
+  await page.waitForLoadState('domcontentloaded');
+  // Wait for the console masthead to confirm the dashboard loaded
+  await page.locator('button[aria-label="Command line terminal"], [data-quickstart-id="qs-masthead-cloudshell"]')
+    .waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
 
   console.log(`Login successful as ${username}`);
   await skipTourIfPresent(page);
