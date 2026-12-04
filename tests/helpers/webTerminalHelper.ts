@@ -8,10 +8,11 @@ export class WebTerminalPage {
   private page: Page;
   private locators: OcpLocators;
 
-  public webTerminalPage: Locator;
+  public webTerminalPage: Locator; // exposed for terminal output reading
 
   constructor(page: Page) {
     this.page = page;
+    console.debug('Initializing WebTerminalPage locators...');
     this.locators = getOcpLocators(page);
     this.webTerminalPage = page.locator('.xterm-helper-textarea');
     this.terminalRows = page.locator('.xterm-rows > div');
@@ -21,7 +22,9 @@ export class WebTerminalPage {
     console.debug('Clicking on Web Terminal icon...');
 
     try {
+      console.debug('Waiting for Web Terminal button to be visible...');
       await this.locators.webTerminalButton.waitFor({ state: 'visible', timeout: 30000 });
+      console.debug('Web Terminal button is visible, attempting click...');
       await this.locators.webTerminalButton.click({ timeout: 10000 });
       console.debug('Successfully clicked Web Terminal button');
     } catch (error) {
@@ -43,41 +46,49 @@ export class WebTerminalPage {
     }
   }
 
-  async openWebTerminal(timeout: number) {
-    console.debug("Opening Web Terminal...");
-    await this.clickOnWebTerminalIcon();
+  async openWebTerminal(timeout: number, maxRetries: number = 2) {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      console.debug(`Opening Web Terminal (attempt ${attempt}/${maxRetries})...`);
+      await this.clickOnWebTerminalIcon();
 
-    const terminalTextArea = this.webTerminalPage;
-    const initPanel = this.page.locator('section').filter({
-      has: this.page.getByRole('heading', { name: 'Initialize terminal' })
-    });
+      const terminalTextArea = this.webTerminalPage;
+      const initPanel = this.page.locator('section').filter({
+        has: this.page.getByRole('heading', { name: 'Initialize terminal' })
+      });
 
-    console.debug("Detecting whether terminal needs initialization...");
+      console.debug("Detecting whether terminal needs initialization...");
 
-    const result = await Promise.race([
-      initPanel.waitFor({ state: 'visible', timeout }).then(() => 'init' as const).catch(() => null),
-      terminalTextArea.waitFor({ state: 'visible', timeout }).then(() => 'ready' as const).catch(() => null),
-      this.locators.errorIndicator.waitFor({ state: 'visible', timeout }).then(() => 'error' as const).catch(() => null),
-    ]);
+      const result = await Promise.race([
+        initPanel.waitFor({ state: 'visible', timeout }).then(() => 'init' as const).catch(() => null),
+        terminalTextArea.waitFor({ state: 'visible', timeout }).then(() => 'ready' as const).catch(() => null),
+        this.locators.errorIndicator.waitFor({ state: 'visible', timeout }).then(() => 'error' as const).catch(() => null),
+      ]);
 
-    if (result === 'init') {
-      console.debug("Terminal initialization detected -- waiting for it to finish...");
-      await this.ensureTerminalInitialized(timeout);
-      console.debug("Waiting for terminal to be visible...");
-      await terminalTextArea.waitFor({ state: 'visible', timeout });
-    } else if (result === 'error') {
-      console.debug("Terminal error detected -- attempting retry...");
-      await this.retryTerminalConnection();
-      console.debug("Waiting for terminal to be visible after retry...");
-      await terminalTextArea.waitFor({ state: 'visible', timeout });
-    } else if (result === 'ready') {
-      console.debug("Terminal already ready -- skipping initialization.");
-    } else {
-      await this.page.screenshot({ path: 'playwright_logs/error-terminal-open-timeout.png', fullPage: true }).catch(() => {});
-      throw new Error('Terminal did not initialize, become ready, or show an error state within timeout');
+      if (result === 'init') {
+        console.debug("Terminal initialization detected -- waiting for it to finish...");
+        await this.ensureTerminalInitialized(timeout);
+        console.debug("Waiting for terminal to be visible...");
+        await terminalTextArea.waitFor({ state: 'visible', timeout });
+        console.debug("Terminal ready!");
+        return;
+      } else if (result === 'error') {
+        console.debug("Terminal error detected -- attempting retry...");
+        await this.retryTerminalConnection();
+        // "Try again" on OCP 5.0 can reload the page, so re-open the terminal
+        console.debug("Waiting for page to stabilize after retry...");
+        await this.page.waitForLoadState('domcontentloaded');
+        if (attempt < maxRetries) {
+          continue;
+        }
+        throw new Error('Terminal showed error state after all retry attempts');
+      } else if (result === 'ready') {
+        console.debug("Terminal already ready -- skipping initialization.");
+        return;
+      } else {
+        await this.page.screenshot({ path: 'playwright_logs/error-terminal-open-timeout.png', fullPage: true }).catch(() => {});
+        throw new Error('Terminal did not initialize, become ready, or show an error state within timeout');
+      }
     }
-
-    console.debug("Terminal ready!");
   }
 
   async handleProjectCreationIfNeeded(namespace: string, timeout: number) {
@@ -88,22 +99,22 @@ export class WebTerminalPage {
 
     const isDropdownVisible = await projectDropdown.isVisible({ timeout }).catch(() => false);
     if (!isDropdownVisible) {
-      console.warn(`${debugPrefix}: Project dropdown not found within timeout.`);
+      console.warn(`${debugPrefix}: ❌ Project dropdown not found within timeout.`);
       return false;
     }
 
-    console.debug(`${debugPrefix}: Project dropdown detected, clicking to open...`);
+    console.debug(`${debugPrefix}: Project dropdown detected — clicking to open...`);
     await projectDropdown.click();
 
     const isFilterVisible = await projectFilterInput.isVisible({ timeout }).catch(() => false);
     if (!isFilterVisible) {
-      console.warn(`${debugPrefix}: Dropdown filter input not visible.`);
+      console.warn(`${debugPrefix}: ⚠️ Dropdown filter input not visible.`);
       return false;
     }
 
     console.debug(`${debugPrefix}: Typing "${namespace}" in dropdown filter`);
     await projectFilterInput.fill(namespace);
-    await this.page.waitForTimeout(200);
+    await this.page.waitForTimeout(200); // Allow dropdown to update
 
     const projectEntry = this.locators.projectEntry(namespace);
     try {
@@ -116,19 +127,25 @@ export class WebTerminalPage {
     await projectEntry.scrollIntoViewIfNeeded();
     await projectEntry.click();
 
-    console.debug(`${debugPrefix}: Project "${namespace}" selected successfully`);
+    console.debug(`${debugPrefix}: ✅ Project "${namespace}" selected successfully`);
     return true;
   }
 
+  /**
+   * Detects if the "Initialize terminal" page is shown.
+   * If present, clicks the Start button to initialize the terminal.
+   * If not present within timeout, assumes terminal is already initialized.
+   */
   async ensureTerminalInitialized(timeout: number = 5000) {
     try {
       await this.handleProjectCreationIfNeeded(process.env.WEB_TERMINAL_NAMESPACE, SHORT_TIMEOUT);
       console.log('Waiting for start button to become visible');
       await this.locators.startWTButton.waitFor({ state: 'visible', timeout });
+      console.debug("⚠ 'Initialize terminal' view detected!");
       await this.locators.startWTButton.click();
-      console.debug("Clicked Start to initialize terminal.");
+      console.debug("✔ Clicked Start to initialize terminal.");
     } catch (error) {
-      console.debug(`'Initialize terminal' view not found within ${timeout}ms, proceeding directly.`);
+      console.debug(`ℹ 'Initialize terminal' view not found within ${timeout}ms, proceeding directly.`);
     }
   }
 
@@ -144,6 +161,7 @@ export class WebTerminalPage {
 
   async typeAndEnterIntoWebTerminal(text: string) {
     console.debug(`Typing and sending Enter (stdout + stderr to file): ${text}`);
+    // Redirect both stdout and stderr to /tmp/test-stdout.txt
     await this.webTerminalPage.focus();
     await this.page.keyboard.type(`${text} >> /tmp/test-stdout.txt 2>&1`,  { delay: 0 });
     await this.page.keyboard.press('Enter');
@@ -172,35 +190,36 @@ export class WebTerminalPage {
     console.debug("Waiting for terminal to close...");
     try {
       await this.locators.terminalClosedMsg.waitFor({ state: 'visible', timeout });
-      console.debug("Terminal connection closed detected!");
+      console.debug("⚠ Terminal connection closed detected!");
       return true;
     } catch {
-      console.debug("Terminal did not close within timeout");
+      console.debug("ℹ Terminal did not close within timeout");
       return false;
     }
   }
 
   async waitUntilTerminalIsRestarted(timeout: number = 30000) {
-    console.debug('Terminal connection closed! Restarting...');
+    console.debug('⚠ Terminal connection closed! Restarting...');
     await this.locators.restartButton.click({ force: true });
 
+    // Wait for terminal to appear, with timeout
     const startTime = Date.now();
     while (true) {
       const elapsed = Date.now() - startTime;
       if (elapsed > timeout) {
-        throw new Error(`Terminal did not restart within ${timeout / 1000}s`);
+        throw new Error(`❌ Terminal did not restart within ${timeout / 1000}s`);
       }
 
       try {
         if (await this.webTerminalPage.isVisible({ timeout: 1000 })) {
-          console.debug('Terminal restarted and ready!');
+          console.debug('✔ Terminal restarted and ready!');
           break;
         }
       } catch {
         // ignore, retry
       }
 
-      await this.page.waitForTimeout(500);
+      await this.page.waitForTimeout(500); // small wait before retry
     }
   }
 
