@@ -68,11 +68,10 @@ export async function loginOpenShift(page: Page, options: LoginOptions) {
   await passwordInput.fill(password);
   await loginButton.click();
 
-  // A Keycloak authentication URL does not necessarily contain /login.
-  // Require navigation back to the console before declaring login successful.
-  const consoleOrigin = new URL(consoleUrl).origin;
-  await page.waitForURL(url => url.origin === consoleOrigin &&
-    !/^\/(auth|login|oauth)(\/|$)/.test(url.pathname), { timeout: LONG_TIMEOUT });
+  await page.waitForLoadState('domcontentloaded');
+  // Wait for the console masthead to confirm the dashboard loaded
+  await page.locator('button[aria-label="Command line terminal"], [data-quickstart-id="qs-masthead-cloudshell"]')
+    .waitFor({ state: 'visible', timeout: LONG_TIMEOUT });
 
   console.log(`✅ Login successful as ${username}`);
   await skipTourIfPresent(page);

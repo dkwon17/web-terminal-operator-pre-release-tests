@@ -1,48 +1,43 @@
 import { Page, Locator } from '@playwright/test';
 import { OcUtils } from './ocUtils';
-import {SHORT_TIMEOUT} from "./constants";
+import { SHORT_TIMEOUT } from "./constants";
+import { OcpLocators, getOcpLocators } from './ocpLocators';
 
 export class WebTerminalPage {
   public terminalRows: Locator;
   private page: Page;
+  private locators: OcpLocators;
 
-  // Locators
-  private webTerminalButton: Locator;
   public webTerminalPage: Locator; // exposed for terminal output reading
-  private startWTButton: Locator;
 
   constructor(page: Page) {
     this.page = page;
     console.debug('Initializing WebTerminalPage locators...');
-    this.webTerminalButton = page.locator('[data-quickstart-id="qs-masthead-cloudshell"]');
+    this.locators = getOcpLocators(page);
     this.webTerminalPage = page.locator('.xterm-helper-textarea');
-    this.startWTButton = page.locator('div:has-text("Initialize terminal") button[data-test-id="submit-button"]');
     this.terminalRows = page.locator('.xterm-rows > div');
   }
 
   async clickOnWebTerminalIcon() {
     console.debug('Clicking on Web Terminal icon...');
 
-    // Add explicit wait with better error message
     try {
       console.debug('Waiting for Web Terminal button to be visible...');
-      await this.webTerminalButton.waitFor({ state: 'visible', timeout: 30000 });
+      await this.locators.webTerminalButton.waitFor({ state: 'visible', timeout: 30000 });
       console.debug('Web Terminal button is visible, attempting click...');
-      await this.webTerminalButton.click({ timeout: 10000 });
+      await this.locators.webTerminalButton.click({ timeout: 10000 });
       console.debug('Successfully clicked Web Terminal button');
     } catch (error) {
-      // Log detailed error information
-      const count = await this.webTerminalButton.count();
-      console.error(`❌ Failed to click Web Terminal button. Elements found: ${count}`);
+      const count = await this.locators.webTerminalButton.count();
+      console.error(`Failed to click Web Terminal button. Elements found: ${count}`);
 
       if (count > 0) {
-        const isVisible = await this.webTerminalButton.isVisible().catch(() => false);
-        const isEnabled = await this.webTerminalButton.isEnabled().catch(() => false);
-        const box = await this.webTerminalButton.boundingBox().catch(() => null);
+        const isVisible = await this.locators.webTerminalButton.isVisible().catch(() => false);
+        const isEnabled = await this.locators.webTerminalButton.isEnabled().catch(() => false);
+        const box = await this.locators.webTerminalButton.boundingBox().catch(() => null);
         console.error(`Button state - Visible: ${isVisible}, Enabled: ${isEnabled}, BoundingBox: ${JSON.stringify(box)}`);
       }
 
-      // Take a screenshot for debugging
       await this.page.screenshot({ path: 'playwright_logs/error-web-terminal-button.png', fullPage: true }).catch(() => {
         console.debug('Could not save screenshot');
       });
@@ -51,40 +46,49 @@ export class WebTerminalPage {
     }
   }
 
-  async clickOnStartWebTerminalButton() {
-    console.debug('Clicking Start Web Terminal button...');
-    await this.startWTButton.click();
-  }
+  async openWebTerminal(timeout: number, maxRetries: number = 2) {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      console.debug(`Opening Web Terminal (attempt ${attempt}/${maxRetries})...`);
+      await this.clickOnWebTerminalIcon();
 
-  async openWebTerminal(timeout: number) {
-    console.debug("Opening Web Terminal...");
-    await this.clickOnWebTerminalIcon();
+      const terminalTextArea = this.webTerminalPage;
+      const initPanel = this.page.locator('section').filter({
+        has: this.page.getByRole('heading', { name: 'Initialize terminal' })
+      });
 
-    const terminalTextArea = this.webTerminalPage; // Your xterm locator
-    // Use the new, robust locator
-    const initPanel = this.page.locator('section').filter({
-      has: this.page.getByRole('heading', { name: 'Initialize terminal' })
-    });
+      console.debug("Detecting whether terminal needs initialization...");
 
-    console.debug("⏳ Detecting whether terminal needs initialization...");
+      const result = await Promise.race([
+        initPanel.waitFor({ state: 'visible', timeout }).then(() => 'init' as const).catch(() => null),
+        terminalTextArea.waitFor({ state: 'visible', timeout }).then(() => 'ready' as const).catch(() => null),
+        this.locators.errorIndicator.waitFor({ state: 'visible', timeout }).then(() => 'error' as const).catch(() => null),
+      ]);
 
-    const initNeeded = await Promise.race([
-      // Check if the initialization panel is visible
-      initPanel.waitFor({ state: 'visible', timeout }).then(() => true).catch(() => false),
-      // Check if the terminal itself is visible
-      terminalTextArea.waitFor({ state: 'visible', timeout }).then(() => false).catch(() => false)
-    ]);
-
-    if (initNeeded) {
-      console.debug("🛠 Terminal initialization detected — waiting for it to finish...");
-      await this.ensureTerminalInitialized(timeout);
-      console.debug("⏳ Waiting for terminal to be visible...");
-      await terminalTextArea.waitFor({ state: 'visible', timeout });
-    } else {
-      console.debug("⚡ Terminal already ready — skipping initialization.");
+      if (result === 'init') {
+        console.debug("Terminal initialization detected -- waiting for it to finish...");
+        await this.ensureTerminalInitialized(timeout);
+        console.debug("Waiting for terminal to be visible...");
+        await terminalTextArea.waitFor({ state: 'visible', timeout });
+        console.debug("Terminal ready!");
+        return;
+      } else if (result === 'error') {
+        console.debug("Terminal error detected -- attempting retry...");
+        await this.retryTerminalConnection();
+        // "Try again" on OCP 5.0 can reload the page, so re-open the terminal
+        console.debug("Waiting for page to stabilize after retry...");
+        await this.page.waitForLoadState('domcontentloaded');
+        if (attempt < maxRetries) {
+          continue;
+        }
+        throw new Error('Terminal showed error state after all retry attempts');
+      } else if (result === 'ready') {
+        console.debug("Terminal already ready -- skipping initialization.");
+        return;
+      } else {
+        await this.page.screenshot({ path: 'playwright_logs/error-terminal-open-timeout.png', fullPage: true }).catch(() => {});
+        throw new Error('Terminal did not initialize, become ready, or show an error state within timeout');
+      }
     }
-
-    console.debug("✔ Terminal ready!");
   }
 
   async handleProjectCreationIfNeeded(namespace: string, timeout: number) {
@@ -112,32 +116,11 @@ export class WebTerminalPage {
     await projectFilterInput.fill(namespace);
     await this.page.waitForTimeout(200); // Allow dropdown to update
 
-    console.log(`${debugPrefix}: Waiting for project entry (handles 4.17 & 4.20)...`);
-
-    // Race between 4.20 button and 4.17 li
-    const entry20Promise = this.page
-        .locator(`button#${namespace}-link`)
-        .waitFor({ state: 'visible', timeout })
-        .then(() => 'v4.20')
-        .catch(() => false);
-
-    const entry17Promise = this.page
-        .locator(`li[role="option"] >> text="${namespace}"`)
-        .waitFor({ state: 'visible', timeout })
-        .then(() => 'v4.17')
-        .catch(() => false);
-
-    const result = await Promise.race([entry20Promise, entry17Promise]);
-
-    let projectEntry;
-    if (result === 'v4.20') {
-      console.log(`${debugPrefix}: Detected OpenShift 4.20 style project entry`);
-      projectEntry = this.page.locator(`button#${namespace}-link`);
-    } else if (result === 'v4.17') {
-      console.log(`${debugPrefix}: Detected OpenShift 4.17 style project entry`);
-      projectEntry = this.page.locator(`li[role="option"] >> text="${namespace}"`);
-    } else {
-      console.warn(`${debugPrefix}: ⚠️ Project "${namespace}" not found in dropdown list.`);
+    const projectEntry = this.locators.projectEntry(namespace);
+    try {
+      await projectEntry.waitFor({ state: 'visible', timeout });
+    } catch {
+      console.warn(`${debugPrefix}: Project "${namespace}" not found in dropdown list.`);
       return false;
     }
 
@@ -148,7 +131,6 @@ export class WebTerminalPage {
     return true;
   }
 
-
   /**
    * Detects if the "Initialize terminal" page is shown.
    * If present, clicks the Start button to initialize the terminal.
@@ -158,12 +140,22 @@ export class WebTerminalPage {
     try {
       await this.handleProjectCreationIfNeeded(process.env.WEB_TERMINAL_NAMESPACE, SHORT_TIMEOUT);
       console.log('Waiting for start button to become visible');
-      await this.startWTButton.waitFor({ state: 'visible', timeout });
+      await this.locators.startWTButton.waitFor({ state: 'visible', timeout });
       console.debug("⚠ 'Initialize terminal' view detected!");
-      await this.clickOnStartWebTerminalButton();
+      await this.locators.startWTButton.click();
       console.debug("✔ Clicked Start to initialize terminal.");
     } catch (error) {
       console.debug(`ℹ 'Initialize terminal' view not found within ${timeout}ms, proceeding directly.`);
+    }
+  }
+
+  async retryTerminalConnection() {
+    try {
+      await this.locators.restartButton.waitFor({ state: 'visible', timeout: 10000 });
+      console.debug("Clicking retry/restart button...");
+      await this.locators.restartButton.click({ force: true });
+    } catch {
+      console.debug("Retry button not found, terminal may recover on its own.");
     }
   }
 
@@ -173,7 +165,6 @@ export class WebTerminalPage {
     await this.webTerminalPage.focus();
     await this.page.keyboard.type(`${text} >> /tmp/test-stdout.txt 2>&1`,  { delay: 0 });
     await this.page.keyboard.press('Enter');
-    // Small delay to allow command to start executing before we try to read output
     await this.page.waitForTimeout(500);
   }
 
@@ -182,14 +173,6 @@ export class WebTerminalPage {
     await this.page.keyboard.type(`${text}`,  { delay: 0 });
     await this.page.keyboard.press('Enter');
   }
-
-  /*
-   * This version only works with OpenShift 4.20
-   */
-  // async getTerminalOutput(): Promise<string> {
-  //   const text = await this.page.locator('.xterm-rows').evaluate((el) => el.textContent);
-  //   return text?.replace(/\s+/g, ' ').trim() || '';
-  // }
 
   async waitForOutputContains(expected: string, timeout = 10000) {
     const start = Date.now();
@@ -204,12 +187,9 @@ export class WebTerminalPage {
   }
 
   async waitForTerminalClosed(timeout: number = 30000) {
-    const closedMsg = this.page.locator(
-        'div.co-cloudshell-exec__error-msg:has-text("The terminal connection has closed")'
-    );
     console.debug("Waiting for terminal to close...");
     try {
-      await closedMsg.waitFor({ state: 'visible', timeout }); // actively waits up to `timeout`
+      await this.locators.terminalClosedMsg.waitFor({ state: 'visible', timeout });
       console.debug("⚠ Terminal connection closed detected!");
       return true;
     } catch {
@@ -219,10 +199,8 @@ export class WebTerminalPage {
   }
 
   async waitUntilTerminalIsRestarted(timeout: number = 30000) {
-    const restartBtn = this.page.locator('button:has-text("Restart terminal")');
-
     console.debug('⚠ Terminal connection closed! Restarting...');
-    await restartBtn.click({ force: true });
+    await this.locators.restartButton.click({ force: true });
 
     // Wait for terminal to appear, with timeout
     const startTime = Date.now();
@@ -233,7 +211,6 @@ export class WebTerminalPage {
       }
 
       try {
-        // Replace with your existing wait for xterm logic
         if (await this.webTerminalPage.isVisible({ timeout: 1000 })) {
           console.debug('✔ Terminal restarted and ready!');
           break;
